@@ -462,19 +462,66 @@ function stepFish(dt,t){
   fishMesh.instanceMatrix.needsUpdate=true;
 }
 
-/* Footprints in sand */
-const PRINTS=160, printMesh=new THREE.InstancedMesh(new THREE.CircleGeometry(.34,9),
-  new THREE.MeshBasicMaterial({color:0xc9a96a,map:TEX.sand,transparent:true,opacity:.75,depthWrite:false}),PRINTS);
-printMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage); scene.add(printMesh);
-const prints=[]; let printIdx=0, printTimer=0;
-function dropPrint(x,z,yaw){const y=groundH(x,z); if(y<-.1||y>1.6)return;
-  prints[printIdx]={x,z,yaw,age:0}; printIdx=(printIdx+1)%PRINTS;}
+/* Footprints: compressed-sand decals (GroundsJS-style deformable terrain).
+   A sole-shaped alpha texture (light displaced rim, dark compressed ball/heel/toes)
+   is instanced per step; wet low sand takes a deeper, darker print that holds for
+   minutes and fades slowly back to sand colour. Feet alternate and mirror. */
+let wetness=0; /* 0 dry .. 1 saturated; driven by rain in stepPuddles below */
+function printTexture(){const cv=document.createElement("canvas");cv.width=128;cv.height=192;
+  const x=cv.getContext("2d");
+  const blob=(cx,cy,rx,ry,stops)=>{x.save();x.translate(cx,cy);x.scale(rx,ry);
+    const g=x.createRadialGradient(0,0,.1,0,0,1);stops.forEach(st=>g.addColorStop(st[0],st[1]));
+    x.fillStyle=g;x.beginPath();x.arc(0,0,1,0,7);x.fill();x.restore();};
+  /* displaced pale rim around where the sole pressed */
+  blob(64,66,42,56,[[0,"rgba(255,242,208,.5)"],[.75,"rgba(255,242,208,.38)"],[1,"rgba(255,242,208,0)"]]);
+  blob(64,152,34,40,[[0,"rgba(255,242,208,.5)"],[.75,"rgba(255,242,208,.34)"],[1,"rgba(255,242,208,0)"]]);
+  /* compressed dark sole: ball, arch (offset, mirrored per foot), heel */
+  const dark=[[0,"rgba(88,62,32,.96)"],[.55,"rgba(116,86,46,.88)"],[.85,"rgba(146,114,68,.45)"],[1,"rgba(146,114,68,0)"]];
+  blob(64,64,34,48,dark); blob(64,152,26,33,dark); blob(46,112,15,30,dark);
+  /* toes, big to small */
+  [[38,20,11],[58,13,9],[76,14,8],[91,19,7],[103,27,6]].forEach(t=>blob(t[0],t[1],t[2],t[2]*1.25,dark));
+  /* kicked-up grains */
+  x.fillStyle="rgba(120,92,52,.5)";
+  for(let i=0;i<70;i++){const a=Math.random()*7,r=34+Math.random()*26;
+    x.fillRect(64+Math.cos(a)*r,100+Math.sin(a)*r*1.5,2,2);}
+  const t=new THREE.CanvasTexture(cv);t.colorSpace=THREE.SRGBColorSpace;t.anisotropy=4;return t;}
+const printGeo=new THREE.PlaneGeometry(.66,1.08); printGeo.rotateX(-Math.PI/2); /* toe toward -Z */
+const PRINTS=420, printMesh=new THREE.InstancedMesh(printGeo,
+  new THREE.MeshBasicMaterial({map:printTexture(),transparent:true,opacity:.95,depthWrite:false,
+    polygonOffset:true,polygonOffsetFactor:-2}),PRINTS);
+printMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage); printMesh.renderOrder=2;
+printMesh.frustumCulled=false; scene.add(printMesh);
+const prints=[]; let printIdx=0, printTimer=0, footSide=1;
+const _pc=new THREE.Color(), _sandTint=new THREE.Color(1.06,1.0,.9), _deepTint=new THREE.Color(.42,.34,.26);
+const _up=new THREE.Vector3(0,1,0), _n=new THREE.Vector3(), _qn=new THREE.Quaternion(), _qy=new THREE.Quaternion();
+function groundQuat(x,z,yaw,out){const e=1.2;
+  _n.set(-(groundH(x+e,z)-groundH(x-e,z))/(2*e),1,-(groundH(x,z+e)-groundH(x,z-e))/(2*e)).normalize();
+  _qn.setFromUnitVectors(_up,_n); _qy.setFromAxisAngle(_up,yaw);
+  return out.copy(_qn).multiply(_qy);}
+for(let i=0;i<PRINTS;i++){_d.position.set(0,-10,0);_d.quaternion.identity();_d.scale.setScalar(0);
+  _d.updateMatrix();printMesh.setMatrixAt(i,_d.matrix);printMesh.setColorAt(i,_sandTint);}
+function dropPrint(x,z,yaw,side,boost){const y=groundH(x,z); if(y<-.15||y>1.7)return false;
+  /* low wet sand compresses deeper and darker; dry high sand barely holds */
+  const depth=clamp(.62+wetness*.55+(0.7-y)*.22+(boost||0),.45,1.35);
+  prints[printIdx]={x,z,yaw,age:0,side:side||1,depth,life:170+depth*150};
+  printIdx=(printIdx+1)%PRINTS;
+  if(typeof spawnRipple==="function")spawnRipple(x,z,true);
+  return true;}
 function stepPrints(dt){let dirty=false;
-  for(let i=0;i<PRINTS;i++){const p=prints[i]; if(!p)continue; p.age+=dt; dirty=true;
-    const s=clamp(1-p.age/46,0,1);
-    _d.position.set(p.x,groundH(p.x,p.z)+.06,p.z); _d.rotation.set(-Math.PI/2,0,-p.yaw);
-    _d.scale.set(.72*s,1.25*s,1); _d.updateMatrix(); printMesh.setMatrixAt(i,_d.matrix);}
-  if(dirty)printMesh.instanceMatrix.needsUpdate=true;}
+  const erode=(typeof S!=="undefined"&&S.weather==="shower")?1.7:1; /* rain washes prints out faster */
+  for(let i=0;i<PRINTS;i++){const p=prints[i]; if(!p)continue; p.age+=dt*erode; dirty=true;
+    const k=p.age/p.life;
+    if(k>=1){prints[i]=null;_d.position.set(0,-10,0);_d.scale.setScalar(0);_d.updateMatrix();
+      printMesh.setMatrixAt(i,_d.matrix);continue;}
+    /* hold full depth, then fade slowly over the back half of life */
+    const hold=k<.5?1:1-(k-.5)/.5, strength=hold*hold*(3-2*hold);
+    const sc=(.9+p.depth*.16)*(k>.9?1-(k-.9)*3:1);
+    _d.position.set(p.x,groundH(p.x,p.z)+.05,p.z); groundQuat(p.x,p.z,p.yaw+Math.PI,_d.quaternion) /* baked plane toe faces +Z */;
+    _d.scale.set(p.side*sc,sc,1); _d.updateMatrix(); printMesh.setMatrixAt(i,_d.matrix);
+    _pc.copy(_sandTint).lerp(_deepTint,clamp(strength*p.depth,0,1));
+    printMesh.setColorAt(i,_pc);}
+  if(dirty){printMesh.instanceMatrix.needsUpdate=true;
+    if(printMesh.instanceColor)printMesh.instanceColor.needsUpdate=true;}}
 
 /* Rain */
 const RAIN=700, rainPos=new Float32Array(RAIN*3);
@@ -483,6 +530,81 @@ const rainGeo=new THREE.BufferGeometry();
 rainGeo.setAttribute("position",new THREE.BufferAttribute(rainPos,3));
 const rain=new THREE.Points(rainGeo,new THREE.PointsMaterial({color:0xbfe3f2,size:.32,transparent:true,opacity:.75}));
 rain.visible=false; scene.add(rain);
+
+/* Puddles: wet reflective discs in low sand. Showers saturate the sand (wetness),
+   puddles appear and grow in the hollows, then dry out slowly after the rain.
+   Each has a dark wet-sand halo under a specular water disc that mirrors the sky. */
+function puddleGeo(seed){const g=new THREE.CircleGeometry(1,26), pos=g.attributes.position;
+  for(let i=1;i<pos.count;i++){const x=pos.getX(i),y=pos.getY(i),a=Math.atan2(y,x);
+    const r=.8+.16*Math.sin(a*3+seed)+.1*Math.sin(a*5+seed*2.7);
+    pos.setXY(i,Math.cos(a)*r,Math.sin(a)*r);}
+  g.rotateX(-Math.PI/2); return g;}
+const puddles=[], _puddleBlue=new THREE.Color(0x3f88ad);
+(function placePuddles(){let tries=0;
+  while(puddles.length<36&&tries++<900){const a=rnd()*Math.PI*2,r=rr(60,104);
+    const x=Math.cos(a)*r,z=Math.sin(a)*r,h=groundH(x,z);
+    if(h<-.05||h>.95)continue; /* low sand only, above the lagoon wash */
+    const avg=(groundH(x+7,z)+groundH(x-7,z)+groundH(x,z+7)+groundH(x,z-7))/4;
+    if(h>avg+.14)continue; /* hollows, not crests */
+    if(puddles.some(p=>Math.hypot(p.x-x,p.z-z)<9))continue;
+    if(Math.hypot(x-seepPos.x,z-seepPos.z)<8)continue;
+    const maxR=rr(1.7,4.3), seed=rnd()*10, y=h+.09;
+    const halo=new THREE.Mesh(puddleGeo(seed+3),new THREE.MeshBasicMaterial({color:0x8f7042,
+      transparent:true,opacity:0,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-1}));
+    halo.position.set(x,y-.035,z); groundQuat(x,z,rnd()*7,halo.quaternion);
+    halo.renderOrder=1; halo.visible=false;
+    const water=new THREE.Mesh(puddleGeo(seed),new THREE.MeshPhongMaterial({color:0x86bfd4,
+      specular:0xffffff,shininess:240,transparent:true,opacity:0,depthWrite:false,
+      polygonOffset:true,polygonOffsetFactor:-3}));
+    water.position.set(x,y,z); water.quaternion.copy(halo.quaternion);
+    water.renderOrder=3; water.visible=false;
+    scene.add(halo); scene.add(water);
+    puddles.push({x,z,y,maxR,threshold:rr(.06,.5),fill:0,halo,water,stretch:rr(.65,1)});}})();
+/* Rain ripples expanding on puddle surfaces (and where a foot lands in one) */
+const rippleGeo=new THREE.RingGeometry(.82,1,22); rippleGeo.rotateX(-Math.PI/2);
+const RIPPLES=64, rippleMesh=new THREE.InstancedMesh(rippleGeo,
+  new THREE.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:.55,depthWrite:false,
+    side:THREE.DoubleSide}),RIPPLES);
+rippleMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage); rippleMesh.renderOrder=4;
+rippleMesh.frustumCulled=false; rippleMesh.visible=false; scene.add(rippleMesh);
+const ripples=[]; let rippleIdx=0, rippleTimer=0;
+const _rc=new THREE.Color();
+for(let i=0;i<RIPPLES;i++){_d.position.set(0,-10,0);_d.quaternion.identity();_d.scale.setScalar(0);
+  _d.updateMatrix();rippleMesh.setMatrixAt(i,_d.matrix);rippleMesh.setColorAt(i,_rc.setRGB(1,1,1));}
+function spawnRipple(x,z,fromFoot){const p=puddles.find(p=>p.fill>.08&&Math.hypot(p.x-x,p.z-z)<p.maxR*p.fill+.4);
+  if(!p)return false;
+  ripples[rippleIdx]={x:fromFoot?x:p.x+rr(-.5,.5)*p.maxR*p.fill,
+    z:fromFoot?z:p.z+rr(-.5,.5)*p.maxR*p.fill,y:p.y+.02,age:0,life:fromFoot?.9:1.5,
+    max:fromFoot?.8:rr(.5,1.1)};
+  rippleIdx=(rippleIdx+1)%RIPPLES; return true;}
+function stepPuddles(dt){
+  const raining=typeof S!=="undefined"&&S.weather==="shower";
+  const misty=typeof S!=="undefined"&&S.weather==="mist";
+  wetness=clamp(wetness+(raining?dt/26:misty?dt/300:-dt/150),0,1);
+  for(const p of puddles){
+    p.fill=clamp((wetness-p.threshold)/(1-p.threshold),0,1);
+    const vis=p.fill>.015; p.water.visible=vis; p.halo.visible=vis; if(!vis)continue;
+    const r=p.maxR*(.3+.7*Math.sqrt(p.fill));
+    p.water.scale.set(r,1,r*p.stretch); p.halo.scale.set(r*1.28,1,r*p.stretch*1.28);
+    p.water.material.opacity=.3+.58*p.fill;
+    p.water.material.color.copy(scene.background).lerp(_puddleBlue,.45);
+    p.water.material.emissive.copy(scene.background).multiplyScalar(.28*p.fill);
+    p.halo.material.opacity=.38*p.fill;}
+  /* ripples only while it rains (foot splashes reuse the same pool) */
+  rippleTimer-=dt;
+  if(raining&&rippleTimer<=0){rippleTimer=.12;
+    const wet=puddles.filter(p=>p.fill>.1);
+    if(wet.length){const p=wet[Math.floor(Math.random()*wet.length)];spawnRipple(p.x,p.z,false);}}
+  let any=false;
+  for(let i=0;i<RIPPLES;i++){const rp=ripples[i]; if(!rp)continue; any=true; rp.age+=dt;
+    const k=rp.age/rp.life;
+    if(k>=1){ripples[i]=null;_d.position.set(0,-10,0);_d.scale.setScalar(0);}
+    else{const r=.12+rp.max*k;_d.position.set(rp.x,rp.y,rp.z);_d.quaternion.identity();
+      _d.scale.set(r,r,1);_rc.setScalar(1-k*.85);rippleMesh.setColorAt(i,_rc);}
+    _d.updateMatrix();rippleMesh.setMatrixAt(i,_d.matrix);}
+  rippleMesh.visible=any;
+  if(any){rippleMesh.instanceMatrix.needsUpdate=true;
+    if(rippleMesh.instanceColor)rippleMesh.instanceColor.needsUpdate=true;}}
 
 /* Birds */
 const birds=[];
@@ -895,9 +1017,10 @@ function tick(now){requestAnimationFrame(tick);
     if(pr>128){player.x*=128/pr;player.z*=128/pr; if(Math.random()<dt*.5)toast("Reef break — too rough to swim out 🌊");}
     const moving=Math.hypot(player.vx,player.vz);
     printTimer-=dt*moving;
-    if(moving>1.2&&printTimer<=0){printTimer=2.1;
-      dropPrint(player.x+Math.cos(player.yaw)*.28*(printIdx%2?1:-1),
-                player.z-Math.sin(player.yaw)*.28*(printIdx%2?1:-1),player.yaw);}
+    if(moving>1.2&&printTimer<=0){printTimer=moving>9?2.5:1.95; /* stride lengthens at a run */
+      if(dropPrint(player.x+Math.cos(player.yaw)*.3*footSide,
+                player.z-Math.sin(player.yaw)*.3*footSide,player.yaw,footSide,
+                moving>9?.22:0))footSide=-footSide;} /* alternate feet */
     /* stats */
     const drain=S.weather==="shower"?.82:1;
     S.hunger=clamp(S.hunger-dt*.34*(moving>4?1.5:1),0,100);
@@ -932,7 +1055,7 @@ function tick(now){requestAnimationFrame(tick);
     camera.position.set(Math.cos(a)*88,26,Math.sin(a)*88); camera.lookAt(0,2,0);}
   /* ambient life */
   stepSky(S.started?dt:dt*.25);
-  stepFish(dt,elapsed); stepPrints(dt); stepPirate(dt,elapsed);
+  stepFish(dt,elapsed); stepPrints(dt); stepPuddles(dt); stepPirate(dt,elapsed);
   lagoon.position.y=-.32+Math.sin(elapsed*.9)*.05;
   ocean.position.y=-.55+Math.sin(elapsed*.6)*.07;
   clouds.forEach((c,i)=>{c.position.x+=dt*(1.1+i*.06); if(c.position.x>460)c.position.x=-460;});
@@ -961,7 +1084,10 @@ window.__game={S,player,items,gain,objective,PIRATE,lazyPirateGLBs,fireCannon,bo
   start:()=>$("startBtn").click(),
   give:(k,n)=>{gain(k,n);objective();},
   teleport:(x,z,yaw)=>{player.x=x;player.z=z;if(yaw!==undefined)player.yaw=yaw;findNearest();},
-  interact:()=>{findNearest();doInteract();}};
+  interact:()=>{findNearest();doInteract();},
+  grounds:{prints,puddles,dropPrint,stepPrints,stepPuddles,
+    get wetness(){return wetness;},setWetness:v=>{wetness=clamp(v,0,1);stepPuddles(0);},
+    setWeather:w=>{S.weather=w;rain.visible=w==="shower";}}};
 if(new URLSearchParams(location.search).has("auto"))$("startBtn").click();
 requestAnimationFrame(tick);
 </script>
